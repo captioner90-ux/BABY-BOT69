@@ -1,68 +1,78 @@
 const axios = require("axios");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 
 module.exports = {
-  config: {
-    name: "bkashf",
-    version: "1.0.1",
-    author: "AYAN & Gemini",
-    countDown: 5,
-    role: 0,
-    shortDescription: { en: "Create a fake Bkash screenshot" },
-    category: "fun",
-    guide: { en: "{pn} number - transactionID - amount" }
-  },
+	config: {
+		name: "bkashf",
+		version: "1.1",
+		author: "AYAN",
+		countDown: 5,
+		role: 0,
+		shortDescription: "Create a fake Bkash screenshot",
+		longDescription: "Generate a fake Bkash transaction screenshot",
+		category: "fun",
+		guide: "{pn} <number> - <transaction ID> - <amount>\nExample: {pn} 017xxxxxxxx - TXN12345 - 1000"
+	},
 
-  onStart: async function ({ api, event, args }) {
-    const { threadID, messageID } = event;
-    const input = args.join(" ");
+	onStart: async function ({ api, event, args, message }) {
+		const input = args.join(" ").trim();
+		const parts = input.split("-").map(p => p.trim()).filter(Boolean);
 
-    // ১. ইনপুট চেক
-    if (!input || !input.includes("-")) {
-      return api.sendMessage(
-        `❌ সঠিক ফরম্যাট ব্যবহার করুন!\nউদাহরণ: {pn} 017xxxxxxxx - TXN12345 - 1000`,
-        threadID,
-        messageID
-      );
-    }
+		if (parts.length < 3) {
+			const prefix = global.GoatBot?.config?.prefix || "/";
+			return message.reply(
+				`❌ Wrong format!\nUse: ${prefix}bkashf 017xxxxxxxx - TXN12345 - 1000`
+			);
+		}
 
-    const parts = input.split("-");
-    if (parts.length < 3) {
-      return api.sendMessage("⚠️ দয়া করে নম্বর, ট্রানজ্যাকশন আইডি এবং টাকার পরিমাণ—তিনটিই দিন।", threadID, messageID);
-    }
+		const [number, transaction, amount] = parts;
+		const url = `https://masterapi.site/api/bkashf.php?number=${encodeURIComponent(number)}&transaction=${encodeURIComponent(transaction)}&amount=${encodeURIComponent(amount)}`;
 
-    const number = parts[0].trim();
-    const transaction = parts[1].trim();
-    const amount = parts[2].trim();
+		let waitMsgID = null;
+		let tempFilePath = null;
 
-    // ২. এপিআই ইউআরএল
-    const url = `https://masterapi.site/api/bkashf.php?number=${encodeURIComponent(number)}&transaction=${encodeURIComponent(transaction)}&amount=${encodeURIComponent(amount)}`;
+		try {
+			api.sendMessage(
+				"📤 𝗚𝗲𝗻𝗲𝗿𝗮𝘁𝗶𝗻𝗴 𝗳𝗮𝗸𝗲 𝗕𝗸𝗮𝘀𝗵 𝘀𝗰𝗿𝗲𝗲𝗻𝘀𝗵𝗼𝘁... 𝗣𝗹𝗲𝗮𝘀𝗲 𝘄𝗮𝗶𝘁 🕐",
+				event.threadID,
+				(err, info) => {
+					if (!err && info?.messageID) {
+						waitMsgID = info.messageID;
+						setTimeout(() => {
+							api.unsendMessage(waitMsgID, () => {});
+						}, 4000);
+					}
+				}
+			);
 
-    // ৩. লোডিং মেসেজ
-    api.sendMessage(
-      `📤 𝗚𝗲𝗻𝗲𝗿𝗮𝘁𝗶𝗻𝗴 𝗳𝗮𝗸𝗲 𝗕𝗸𝗮𝘀𝗵 𝘀𝗰𝗿𝗲𝗲𝗻𝘀𝗵𝗼𝘁... 𝗣𝗹𝗲𝗮𝘀𝗲 𝘄𝗮𝗶𝘁 🕐`,
-      threadID,
-      (err, info) => {
-        if (!err) setTimeout(() => api.unsendMessage(info.messageID), 4000);
-      },
-      messageID
-    );
+			const response = await axios.get(url, {
+				responseType: "arraybuffer",
+				timeout: 25000
+			});
 
-    try {
-      // ৪. এপিআই থেকে ইমেজ নেওয়া
-      const response = await axios.get(url, { responseType: "stream" });
+			const contentType = (response.headers["content-type"] || "").toLowerCase();
+			if (contentType.includes("text/") || contentType.includes("application/json")) {
+				throw new Error("API did not return an image");
+			}
 
-      return api.sendMessage({
-        body: `━━━━━━━━━━━━━━━━━━\n📸 𝗙𝗮𝗸𝗲 𝗕𝗞𝗔𝗦𝗛 𝗦𝗖𝗥𝗘𝗘𝗡𝗦𝗛𝗢𝗧 ✅\n━━━━━━━━━━━━━━━━━━\n\n📱 𝗡𝘂𝗺𝗯𝗲𝗿 : ${number}\n🧾 𝗧𝘅𝗻𝗜𝗗: ${transaction}\n💵 𝗔𝗺𝗼𝘂𝗻𝘁: ৳${amount}\n\n📤 𝗬𝗼𝘂𝗿 𝗿𝗲𝗰𝗲𝗶𝗽𝘁 𝗶𝘀 𝗿𝗲𝗮𝗱𝘆!\n━━━━━━━━━━━━━━━━━━`,
-        attachment: response.data
-      }, threadID, messageID);
+			tempFilePath = path.join(os.tmpdir(), `bkashf_${Date.now()}.png`);
+			fs.writeFileSync(tempFilePath, Buffer.from(response.data));
 
-    } catch (err) {
-      console.error(err);
-      return api.sendMessage(
-        "❌ এপিআই সার্ভারে সমস্যা হচ্ছে অথবা লিঙ্কটি কাজ করছে না।",
-        threadID,
-        messageID
-      );
-    }
-  }
+			await message.reply({
+				body: `━━━━━━━━━━━━━━━━━━\n📸 𝗙𝗮𝗸𝗲 𝗕𝗞𝗔𝗦𝗛 𝗦𝗖𝗥𝗘𝗘𝗡𝗦𝗛𝗢𝗧 ✅\n━━━━━━━━━━━━━━━━━━\n\n📱 𝗠𝗼𝗯𝗶𝗹𝗲 𝗡𝘂𝗺𝗯𝗲𝗿 : ${number}\n🧾 𝐓𝐫𝐚𝐧𝐬𝐚𝐜𝐭𝐢𝐨𝐧 𝐈𝐃: ${transaction}\n💵 𝐀𝐦𝐨𝐮𝐧𝐭: ৳${amount}\n\n📤 𝗬𝗼𝘂𝗿 𝗳𝗮𝗸𝗲 𝗕𝗸𝗮𝘀𝗵 𝗿𝗲𝗰𝗲𝗶𝗽𝘁 𝗶𝘀 𝗿𝗲𝗮𝗱𝘆!\n\n━━━━━━━━━━━━━━━━━━\n\n🛠 𝗣𝗼𝘄𝗲𝗿𝗲𝗱 𝗯𝘆: ─꯭─⃝‌‌𝐙𝐄𝐑𝐎 𝐓𝐖𝐎 𝐂𝐇𝐀𝐓𝐁𝐎𝐓\n━━━━━━━━━━━━━━━━━━`,
+				attachment: fs.createReadStream(tempFilePath)
+			});
+		} catch (err) {
+			console.error("bkashf error:", err?.message || err);
+			return message.reply("❌ An error occurred while generating the screenshot (API might be down).");
+		} finally {
+			if (tempFilePath && fs.existsSync(tempFilePath)) {
+				try {
+					fs.unlinkSync(tempFilePath);
+				} catch (_) {}
+			}
+		}
+	}
 };
