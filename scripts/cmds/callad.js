@@ -1,16 +1,66 @@
 const { getStreamsFromAttachment, log } = global.utils;
-const mediaTypes = ["photo", 'png', "animated_image", "video", "audio"];
+const mediaTypes = ["photo", "png", "animated_image", "video", "audio"];
+
+async function sendMessageSafe(api, formMessage, threadID, replyToMessageID = null) {
+	const sendOnce = (replyID) =>
+		new Promise((resolve, reject) => {
+			let settled = false;
+			const cb = (err, info) => {
+				if (settled) return;
+				settled = true;
+				if (err) reject(err);
+				else resolve(info);
+			};
+			try {
+				const ret = replyID
+					? api.sendMessage(formMessage, threadID, cb, replyID)
+					: api.sendMessage(formMessage, threadID, cb);
+
+				if (ret && typeof ret.then === "function") {
+					ret
+						.then((info) => {
+							if (!settled) {
+								settled = true;
+								resolve(info);
+							}
+						})
+						.catch((err) => {
+							if (!settled) {
+								settled = true;
+								reject(err);
+							}
+						});
+				}
+			} catch (err) {
+				if (!settled) {
+					settled = true;
+					reject(err);
+				}
+			}
+		});
+
+	try {
+		return await sendOnce(replyToMessageID);
+	} catch (err) {
+		// যদি রিপ্লাই করা মেসেজটি ডিলিট/আনসেন্ড হয়ে থাকে, তাহলে সরাসরি মেসেজ পাঠাবে
+		if (replyToMessageID) {
+			return await sendOnce(null);
+		}
+		throw err;
+	}
+}
 
 module.exports = {
 	config: {
 		name: "callad",
-		version: "1.7",
+		version: "1.8",
 		author: "NTKhang",
 		countDown: 5,
 		role: 0,
 		description: {
 			vi: "gửi báo cáo, góp ý, báo lỗi,... của bạn về admin bot",
-			en: "send report, feedback, bug,... to admin bot"
+			en: "send report, feedback, bug,... to admin bot",
+			bn: "বট এডমিনের কাছে রিপোর্ট বা মতামত পাঠান"
 		},
 		category: "contacts admin",
 		guide: {
@@ -39,7 +89,7 @@ module.exports = {
 			sendByUser: "\n- Sent from user",
 			content: "\n\nContent:\n─────────────────\n%1\n─────────────────\nReply this message to send message to user",
 			success: "Sent your message to %1 admin successfully!\n%2",
-			failed: "An error occurred while sending your message to %1 admin\n%2\nCheck console for more details",
+			failed: "\nAn error occurred while sending your message to %1 admin\n%2\nCheck console for more details",
 			reply: "📍 Reply from admin %1:\n─────────────────\n%2\n─────────────────\nReply this message to continue send message to admin",
 			replySuccess: "Sent your reply to admin successfully!",
 			feedback: "📝 Feedback from user %1:\n- User ID: %2%3\n\nContent:\n─────────────────\n%4\n─────────────────\nReply this message to send message to user",
@@ -49,50 +99,76 @@ module.exports = {
 	},
 
 	onStart: async function ({ args, message, event, usersData, threadsData, api, commandName, getLang }) {
-		const { config } = global.GoatBot;
-		if (!args[0])
-			return message.reply(getLang("missingMessage"));
-		const { senderID, threadID, isGroup } = event;
-		if (config.adminBot.length == 0)
+		const config = global.GoatBot?.config || {};
+		const adminBot = Array.isArray(config.adminBot) ? config.adminBot : [];
+
+		if (adminBot.length === 0)
 			return message.reply(getLang("noAdmin"));
-		const senderName = await usersData.getName(senderID);
+
+		const rawAttachments = [
+			...(event.attachments || []),
+			...(event.messageReply?.attachments || [])
+		].filter((item) => mediaTypes.includes(item.type));
+
+		const textContent = args.join(" ").trim();
+		if (!textContent && rawAttachments.length === 0)
+			return message.reply(getLang("missingMessage"));
+
+		const { senderID, threadID, isGroup } = event;
+		const senderName = (await usersData.getName(senderID).catch(() => null)) || "User";
+
+		let groupLine = getLang("sendByUser");
+		if (isGroup) {
+			let threadName = "Unknown Group";
+			try {
+				const tData = await threadsData.get(threadID);
+				threadName = tData?.threadName || (await api.getThreadInfo(threadID))?.threadName || "Unknown Group";
+			} catch (_) {}
+			groupLine = getLang("sendByGroup", threadName, threadID);
+		}
+
 		const msg = "==📨️ CALL ADMIN 📨️=="
 			+ `\n- User Name: ${senderName}`
 			+ `\n- User ID: ${senderID}`
-			+ (isGroup ? getLang("sendByGroup", (await threadsData.get(threadID)).threadName, threadID) : getLang("sendByUser"));
+			+ groupLine;
 
-		const formMessage = {
-			body: msg + getLang("content", args.join(" ")),
-			mentions: [{
-				id: senderID,
-				tag: senderName
-			}],
-			attachment: await getStreamsFromAttachment(
-				[...event.attachments, ...(event.messageReply?.attachments || [])]
-					.filter(item => mediaTypes.includes(item.type))
-			)
-		};
+		const bodyText = msg + getLang("content", textContent || "(Media Attachment)");
 
 		const successIDs = [];
 		const failedIDs = [];
-		const adminNames = await Promise.all(config.adminBot.map(async item => ({
-			id: item,
-			name: await usersData.getName(item)
-		})));
+		const adminNames = await Promise.all(
+			adminBot.map(async (item) => ({
+				id: item,
+				name: (await usersData.getName(item).catch(() => null)) || String(item)
+			}))
+		);
 
-		for (const uid of config.adminBot) {
+		for (const uid of adminBot) {
 			try {
-				const messageSend = await api.sendMessage(formMessage, uid);
+				// প্রতিটি এডমিনের জন্য আলাদা স্ট্রিম তৈরি করা হচ্ছে যাতে একাধিক এডমিন থাকলে স্ট্রিম শেষ না হয়
+				const attachmentStreams = rawAttachments.length > 0
+					? await getStreamsFromAttachment(rawAttachments)
+					: [];
+
+				const formMessage = {
+					body: bodyText,
+					mentions: [{ id: senderID, tag: senderName }],
+					...(attachmentStreams.length > 0 ? { attachment: attachmentStreams } : {})
+				};
+
+				const messageSend = await sendMessageSafe(api, formMessage, uid);
 				successIDs.push(uid);
-				global.GoatBot.onReply.set(messageSend.messageID, {
-					commandName,
-					messageID: messageSend.messageID,
-					threadID,
-					messageIDSender: event.messageID,
-					type: "userCallAdmin"
-				});
-			}
-			catch (err) {
+
+				if (messageSend?.messageID) {
+					global.GoatBot.onReply.set(messageSend.messageID, {
+						commandName,
+						messageID: messageSend.messageID,
+						threadID,
+						messageIDSender: event.messageID,
+						type: "userCallAdmin"
+					});
+				}
+			} catch (err) {
 				failedIDs.push({
 					adminID: uid,
 					error: err
@@ -101,91 +177,119 @@ module.exports = {
 		}
 
 		let msg2 = "";
-		if (successIDs.length > 0)
-			msg2 += getLang("success", successIDs.length,
-				adminNames.filter(item => successIDs.includes(item.id)).map(item => ` <@${item.id}> (${item.name})`).join("\n")
+		const mentionsOut = [];
+
+		if (successIDs.length > 0) {
+			const successAdmins = adminNames.filter((item) => successIDs.includes(item.id));
+			msg2 += getLang(
+				"success",
+				successIDs.length,
+				successAdmins.map((item) => `• @${item.name} (${item.id})`).join("\n")
 			);
+			for (const item of successAdmins) {
+				mentionsOut.push({ id: item.id, tag: `@${item.name}` });
+			}
+		}
+
 		if (failedIDs.length > 0) {
-			msg2 += getLang("failed", failedIDs.length,
-				failedIDs.map(item => ` <@${item.adminID}> (${adminNames.find(item2 => item2.id == item.adminID)?.name || item.adminID})`).join("\n")
+			msg2 += getLang(
+				"failed",
+				failedIDs.length,
+				failedIDs
+					.map((item) => {
+						const name = adminNames.find((a) => a.id == item.adminID)?.name || item.adminID;
+						return `• ${name} (${item.adminID})`;
+					})
+					.join("\n")
 			);
 			log.err("CALL ADMIN", failedIDs);
 		}
+
 		return message.reply({
 			body: msg2,
-			mentions: adminNames.map(item => ({
-				id: item.id,
-				tag: item.name
-			}))
+			...(mentionsOut.length > 0 ? { mentions: mentionsOut } : {})
 		});
 	},
 
-	onReply: async ({ args, event, api, message, Reply, usersData, commandName, getLang }) => {
+	onReply: async ({ args, event, api, message, Reply, usersData, threadsData, commandName, getLang }) => {
+		if (event.senderID == api.getCurrentUserID()) return;
+
 		const { type, threadID, messageIDSender } = Reply;
-		const senderName = await usersData.getName(event.senderID);
+		const senderName = (await usersData.getName(event.senderID).catch(() => null)) || "User";
 		const { isGroup } = event;
+		const rawAttachments = (event.attachments || []).filter((item) => mediaTypes.includes(item.type));
+		const textContent = args.join(" ").trim() || (rawAttachments.length > 0 ? "(Media Attachment)" : "");
 
-		switch (type) {
-			case "userCallAdmin": {
-				const formMessage = {
-					body: getLang("reply", senderName, args.join(" ")),
-					mentions: [{
-						id: event.senderID,
-						tag: senderName
-					}],
-					attachment: await getStreamsFromAttachment(
-						event.attachments.filter(item => mediaTypes.includes(item.type))
-					)
-				};
+		if (!textContent && rawAttachments.length === 0) return;
 
-				api.sendMessage(formMessage, threadID, (err, info) => {
-					if (err)
-						return message.err(err);
-					message.reply(getLang("replyUserSuccess"));
-					global.GoatBot.onReply.set(info.messageID, {
-						commandName,
-						messageID: info.messageID,
-						messageIDSender: event.messageID,
-						threadID: event.threadID,
-						type: "adminReply"
-					});
-				}, messageIDSender);
-				break;
-			}
-			case "adminReply": {
-				let sendByGroup = "";
-				if (isGroup) {
-					const { threadName } = await api.getThreadInfo(event.threadID);
-					sendByGroup = getLang("sendByGroup", threadName, event.threadID);
+		try {
+			switch (type) {
+				case "userCallAdmin": {
+					const attachmentStreams = rawAttachments.length > 0
+						? await getStreamsFromAttachment(rawAttachments)
+						: [];
+
+					const formMessage = {
+						body: getLang("reply", senderName, textContent),
+						mentions: [{ id: event.senderID, tag: senderName }],
+						...(attachmentStreams.length > 0 ? { attachment: attachmentStreams } : {})
+					};
+
+					const info = await sendMessageSafe(api, formMessage, threadID, messageIDSender);
+					await message.reply(getLang("replyUserSuccess"));
+
+					if (info?.messageID) {
+						global.GoatBot.onReply.set(info.messageID, {
+							commandName,
+							messageID: info.messageID,
+							messageIDSender: event.messageID,
+							threadID: event.threadID,
+							type: "adminReply"
+						});
+					}
+					break;
 				}
-				const formMessage = {
-					body: getLang("feedback", senderName, event.senderID, sendByGroup, args.join(" ")),
-					mentions: [{
-						id: event.senderID,
-						tag: senderName
-					}],
-					attachment: await getStreamsFromAttachment(
-						event.attachments.filter(item => mediaTypes.includes(item.type))
-					)
-				};
+				case "adminReply": {
+					let sendByGroup = "";
+					if (isGroup) {
+						let threadName = "Unknown Group";
+						try {
+							const tData = await threadsData.get(event.threadID);
+							threadName = tData?.threadName || (await api.getThreadInfo(event.threadID))?.threadName || "Unknown Group";
+						} catch (_) {}
+						sendByGroup = getLang("sendByGroup", threadName, event.threadID);
+					}
 
-				api.sendMessage(formMessage, threadID, (err, info) => {
-					if (err)
-						return message.err(err);
-					message.reply(getLang("replySuccess"));
-					global.GoatBot.onReply.set(info.messageID, {
-						commandName,
-						messageID: info.messageID,
-						messageIDSender: event.messageID,
-						threadID: event.threadID,
-						type: "userCallAdmin"
-					});
-				}, messageIDSender);
-				break;
+					const attachmentStreams = rawAttachments.length > 0
+						? await getStreamsFromAttachment(rawAttachments)
+						: [];
+
+					const formMessage = {
+						body: getLang("feedback", senderName, event.senderID, sendByGroup, textContent),
+						mentions: [{ id: event.senderID, tag: senderName }],
+						...(attachmentStreams.length > 0 ? { attachment: attachmentStreams } : {})
+					};
+
+					const info = await sendMessageSafe(api, formMessage, threadID, messageIDSender);
+					await message.reply(getLang("replySuccess"));
+
+					if (info?.messageID) {
+						global.GoatBot.onReply.set(info.messageID, {
+							commandName,
+							messageID: info.messageID,
+							messageIDSender: event.messageID,
+							threadID: event.threadID,
+							type: "userCallAdmin"
+						});
+					}
+					break;
+				}
+				default:
+					break;
 			}
-			default: {
-				break;
-			}
+		} catch (err) {
+			log.err("CALL ADMIN REPLY", err);
+			return message.err ? message.err(err) : message.reply("❌ Failed to send reply.");
 		}
 	}
 };
