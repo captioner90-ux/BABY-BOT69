@@ -17,7 +17,7 @@
   "prefix": "!",
   "adminOnly": {
     "enable": false,
-    "ignoreCommand": [FUCK,SEX,CHUDI]
+    "ignoreCommand": []
   },
   "adminBot": [
     "61597333385567",
